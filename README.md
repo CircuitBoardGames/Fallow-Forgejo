@@ -3,7 +3,8 @@
 >
 > **What this is.** A CircuitBoardGames fork of [`fallow-rs/fallow`](https://github.com/fallow-rs/fallow),
 > patched so the action runs on **Forgejo Actions** instead of only on GitHub. The patched code is on
-> branch **`hub/no-sarif`**, tagged **`v3.5.1-hub1`**. Branch `main` tracks upstream unmodified.
+> branch **`hub/no-sarif`**, tagged **`v3.5.1-hub1`**. Branch `main` tracks upstream with
+> the few patches that `.upstream-provenance.json` names.
 >
 > **What changed.** Two steps are removed from the composite action — *Check Code Scanning
 > availability* and *Upload SARIF* (26 lines).
